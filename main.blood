@@ -1,0 +1,463 @@
+namespace bloodfind
+
+// bloodfind: a tiny fd clone written in Blood (pre-alpha 0.0.28).
+// Recursive name search: substring by default, anchored glob when the
+// pattern contains * ? or [class]. .git directories are always skipped;
+// other hidden files are included (unlike fd). Symlinks are listed but
+// never followed. Results are sorted before printing.
+
+pub fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn eq_byte(a: u8, b: u8, ignore_case: bool) -> bool {
+    if ignore_case { lower(a) == lower(b) } else { a == b }
+}
+
+pub fn contains_sub(name: [u8], pat: [u8], ignore_case: bool) -> bool {
+    if pat.len() == 0u64 { return true }
+    if pat.len() > name.len() { return false }
+    let start: u64 = 0u64
+    while start + pat.len() <= name.len() {
+        let i: u64 = 0u64
+        let ok = true
+        while i < pat.len() {
+            if !eq_byte(name[start + i], pat[i], ignore_case) { ok = false; break }
+            i += 1u64
+        }
+        if ok { return true }
+        start += 1u64
+    }
+    false
+}
+
+pub fn has_glob(pat: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < pat.len() {
+        let c = pat[i]
+        if c == 92u8 {
+            if i + 1u64 < pat.len()
+                && (pat[i + 1u64] == 42u8 || pat[i + 1u64] == 63u8
+                    || pat[i + 1u64] == 91u8 || pat[i + 1u64] == 92u8) {
+                return true
+            }
+            i += 2u64
+            continue
+        }
+        if c == 42u8 || c == 63u8 || c == 91u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+// Anchored glob match: * (any run), ? (one byte), [a-z] / [^a-z] classes,
+// \x escapes a metacharacter. Byte-oriented, like the rest of this tool.
+pub fn glob_here(p: [u8], pi: u64, n: [u8], ni: u64, ignore_case: bool) -> bool {
+    if pi >= p.len() { return ni >= n.len() }
+    let c = p[pi]
+    if c == 42u8 {
+        let next = pi
+        while next < p.len() && p[next] == 42u8 { next += 1u64 }
+        if next >= p.len() { return true }
+        let k = ni
+        while k <= n.len() {
+            if glob_here(p, next, n, k, ignore_case) { return true }
+            k += 1u64
+        }
+        return false
+    }
+    if ni >= n.len() { return false }
+    if c == 63u8 {
+        return glob_here(p, pi + 1u64, n, ni + 1u64, ignore_case)
+    }
+    if c == 92u8 && pi + 1u64 < p.len() {
+        if eq_byte(n[ni], p[pi + 1u64], ignore_case) {
+            return glob_here(p, pi + 2u64, n, ni + 1u64, ignore_case)
+        }
+        return false
+    }
+    if c == 91u8 {
+        let j = pi + 1u64
+        let neg = false
+        if j < p.len() && (p[j] == 94u8 || p[j] == 33u8) { neg = true; j += 1u64 }
+        let matched = false
+        let first = true
+        let closed = false
+        while j < p.len() {
+            if p[j] == 93u8 && !first { closed = true; break }
+            first = false
+            if j + 2u64 < p.len() && p[j + 1u64] == 45u8 && p[j + 2u64] != 93u8 {
+                let lo = if ignore_case { lower(p[j]) } else { p[j] }
+                let hi = if ignore_case { lower(p[j + 2u64]) } else { p[j + 2u64] }
+                let b = if ignore_case { lower(n[ni]) } else { n[ni] }
+                if b >= lo && b <= hi { matched = true }
+                j += 3u64
+            } else {
+                if eq_byte(n[ni], p[j], ignore_case) { matched = true }
+                j += 1u64
+            }
+        }
+        if closed {
+            if matched != neg {
+                return glob_here(p, j + 1u64, n, ni + 1u64, ignore_case)
+            }
+            return false
+        }
+        // Unterminated class: '[' is a literal.
+        if eq_byte(n[ni], c, ignore_case) {
+            return glob_here(p, pi + 1u64, n, ni + 1u64, ignore_case)
+        }
+        return false
+    }
+    if eq_byte(n[ni], c, ignore_case) {
+        return glob_here(p, pi + 1u64, n, ni + 1u64, ignore_case)
+    }
+    false
+}
+
+pub fn name_matches(pattern: str, name: str, ignore_case: bool) -> bool {
+    if pattern.len() == 0u64 { return true }
+    let p: [u8] = pattern
+    let n: [u8] = name
+    if has_glob(p) {
+        glob_here(p, 0u64, n, 0u64, ignore_case)
+    } else {
+        contains_sub(n, p, ignore_case)
+    }
+}
+
+pub fn ext_matches(name: str, exts: Vec<str>, ignore_case: bool) -> bool {
+    if exts.len() == 0u64 { return true }
+    let n: [u8] = name
+    let ei: u64 = 0u64
+    while ei < exts.len() {
+        let e: [u8] = exts[ei]
+        if n.len() > e.len() && n[n.len() - e.len() - 1u64] == 46u8 {
+            let tail = n[n.len() - e.len()..n.len()]
+            if contains_sub(tail, e, ignore_case) && tail.len() == e.len() {
+                return true
+            }
+        }
+        ei += 1u64
+    }
+    false
+}
+
+pub fn basename(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        if b[i - 1u64] == 47u8 { return path[i..path.len()] }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+pub fn parse_positive(text: str) -> i64 {
+    let b: [u8] = text
+    if b.len() == 0u64 { return -1i64 }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return -1i64 }
+        value = value * 10u64 + (b[i] - 48u8).to_u64()
+        if value > 1000000u64 { return -1i64 }
+        i += 1u64
+    }
+    if value == 0u64 { return -1i64 }
+    value.to_i64()
+}
+
+pub struct Options {
+    pattern: str,
+    exts: Vec<str>,
+    type_filter: u8,
+    ignore_case: bool,
+    max_depth: u64,
+}
+
+pub struct Stats {
+    matches: u64,
+    errors: u64,
+}
+
+pub fn type_ok(is_dir: bool, opts: Options) -> bool {
+    if opts.type_filter == 1u8 { !is_dir }
+    else if opts.type_filter == 2u8 { is_dir }
+    else { true }
+}
+
+pub fn entry_matches(name: str, is_dir: bool, opts: Options) -> bool {
+    type_ok(is_dir, opts)
+        && name_matches(opts.pattern, name, opts.ignore_case)
+        && ext_matches(name, opts.exts, opts.ignore_case)
+}
+
+pub fn walk(
+    path: str,
+    depth: u64,
+    opts: Options,
+    mut results: Vec<str>,
+    mut stats: Stats,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let entries = try std.sys.Fs.list(path)
+    if entries.is_err() {
+        std.sys.Stdio.eprintln("bloodfind: cannot read directory ${path}")
+        stats.errors += 1u64
+        return
+    }
+    let list = entries.ok() ?? []
+    for e in list {
+        if e.name == ".git" { continue }
+        let child = if path == "." { e.name.clone() } else { std.path.join(path, e.name) }
+        let is_dir = e.kind == .Dir
+        if entry_matches(e.name, is_dir, opts) {
+            results.push(child.clone())
+            stats.matches += 1u64
+        }
+        if is_dir && (opts.max_depth == 0u64 || depth < opts.max_depth) {
+            walk(child, depth + 1u64, opts, mut results, mut stats)?
+        }
+    }
+}
+
+// kind: 101='e' extension, 116='t' type, 100='d' max-depth.
+// Returns false on an invalid value.
+pub fn apply_value(kind: u8, value: str, mut opts: Options) -> bool {
+    if kind == 101u8 {
+        let ext = value
+        if ext.starts_with(".") { ext = ext[1u64..ext.len()] }
+        if ext.len() == 0u64 { return false }
+        opts.exts.push(ext.clone())
+        return true
+    }
+    if kind == 116u8 {
+        if value == "f" || value == "file" { opts.type_filter = 1u8; return true }
+        if value == "d" || value == "dir" || value == "directory" {
+            opts.type_filter = 2u8
+            return true
+        }
+        return false
+    }
+    if kind == 100u8 {
+        let parsed = parse_positive(value)
+        if parsed < 0i64 { return false }
+        opts.max_depth = parsed.to_u64()
+        return true
+    }
+    false
+}
+
+pub fn usage() -> str {
+    "bloodfind 0.1.0 -- a tiny fd clone written in Blood\nusage: bloodfind [OPTIONS] [PATTERN] [PATH...]\n  -e, --extension EXT   only names ending in .EXT (repeatable, dot optional)\n  -t, --type f|d        only files (f) or directories (d)\n  -d, --max-depth N     limit recursion depth (1 = immediate entries)\n  -i, --ignore-case     case-insensitive pattern and extension\n  -h, --help            this help\n  -V, --version         version\nPATTERN matches the file name: substring, or anchored glob if it\ncontains * ? or [class] (e.g. '*.txt', 'test_?.rs'). No pattern lists\neverything. PATH defaults to '.'; a single existing directory argument\nis taken as PATH. .git is always skipped, other hidden files are\nincluded, symlinks are listed but not followed, results are sorted.\nExit code: 0 = matches found, 1 = no matches, 2 = usage/path error.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = Options {
+            pattern: "",
+            exts: [],
+            type_filter: 0u8,
+            ignore_case: false,
+            max_depth: 0u64,
+        }
+        let positionals: Vec<str> = []
+        let only_positional = false
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if only_positional {
+                positionals.push(a.clone())
+            } else if a == "--" {
+                only_positional = true
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("bloodfind 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "--ignore-case" {
+                opts.ignore_case = true
+            } else if a.starts_with("--extension=") || a.starts_with("--type=")
+                || a.starts_with("--max-depth=") {
+                let kind: u8 = if a.starts_with("--extension=") { 101u8 }
+                    else if a.starts_with("--type=") { 116u8 } else { 100u8 }
+                let eq_at: u64 = if kind == 101u8 { 12u64 }
+                    else if kind == 116u8 { 7u64 } else { 12u64 }
+                if !apply_value(kind, a[eq_at..a.len()].clone(), mut opts) {
+                    std.sys.Stdio.eprintln("bloodfind: invalid value in ${a}")
+                    std.os.exit(2u8)
+                }
+            } else if a == "--extension" || a == "--type" || a == "--max-depth" {
+                let kind: u8 = if a == "--extension" { 101u8 }
+                    else if a == "--type" { 116u8 } else { 100u8 }
+                if ai >= args.len() {
+                    std.sys.Stdio.eprintln("bloodfind: ${a} needs a value")
+                    std.os.exit(2u8)
+                }
+                let value = args[ai].clone()
+                ai += 1u64
+                if !apply_value(kind, value, mut opts) {
+                    std.sys.Stdio.eprintln("bloodfind: invalid value '${value}' for ${a}")
+                    std.os.exit(2u8)
+                }
+            } else if a.starts_with("-") && a.len() > 1u64 {
+                let bs: [u8] = a
+                let j: u64 = 1u64
+                while j < bs.len() {
+                    let flag = bs[j]
+                    if flag == 105u8 {
+                        opts.ignore_case = true
+                        j += 1u64
+                    } else if flag == 101u8 || flag == 116u8 || flag == 100u8 {
+                        if j + 1u64 >= bs.len() && ai >= args.len() {
+                            std.sys.Stdio.eprintln("bloodfind: flag in ${a} needs a value")
+                            std.os.exit(2u8)
+                        }
+                        let value = if j + 1u64 < bs.len() {
+                            a[j + 1u64..a.len()].clone()
+                        } else {
+                            let next_arg = args[ai].clone()
+                            ai += 1u64
+                            next_arg.clone()
+                        }
+                        if !apply_value(flag, value, mut opts) {
+                            std.sys.Stdio.eprintln("bloodfind: invalid value '${value}'")
+                            std.os.exit(2u8)
+                        }
+                        j = bs.len()
+                    } else {
+                        std.sys.Stdio.eprintln("bloodfind: unknown flag ${a} (try --help)")
+                        std.os.exit(2u8)
+                    }
+                }
+            } else {
+                positionals.push(a.clone())
+            }
+        }
+
+        let paths: Vec<str> = []
+        if positionals.len() == 0u64 {
+            paths.push(".")
+        } else if positionals.len() == 1u64 {
+            let only = positionals[0].clone()
+            let probe = try std.sys.Fs.list(only)
+            if only == "." || only == ".." || only.contains("/") || probe.is_ok() {
+                paths.push(only.clone())
+            } else {
+                opts.pattern = only.clone()
+                paths.push(".")
+            }
+        } else {
+            let first = positionals[0].clone()
+            let start: u64 = if first == "." || first == ".." || first.contains("/") {
+                0u64
+            } else {
+                opts.pattern = first.clone()
+                1u64
+            }
+            let pi = start
+            while pi < positionals.len() {
+                paths.push(positionals[pi].clone())
+                pi += 1u64
+            }
+        }
+
+        let results: Vec<str> = []
+        let stats = Stats { matches: 0u64, errors: 0u64 }
+        let pi: u64 = 0u64
+        while pi < paths.len() {
+            let path = paths[pi].clone()
+            pi += 1u64
+            let exists_result = try std.sys.Fs.exists(path)
+            if !(exists_result.ok() ?? false) {
+                std.sys.Stdio.eprintln("bloodfind: no such path: ${path}")
+                stats.errors += 1u64
+                continue
+            }
+            let probe = try std.sys.Fs.list(path)
+            if probe.is_err() {
+                // A file (or symlink) given directly: test it itself.
+                if entry_matches(basename(path), false, opts) {
+                    results.push(path.clone())
+                    stats.matches += 1u64
+                }
+                continue
+            }
+            walk(path, 1u64, opts, mut results, mut stats)?
+        }
+        results.sort()
+        let out = std.bytes.Bytes.new()
+        let ri: u64 = 0u64
+        while ri < results.len() {
+            out.push_str(results[ri])
+            out.push_str("\n")
+            ri += 1u64
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        if stats.errors > 0u64 { std.os.exit(2u8) }
+        if stats.matches == 0u64 { std.os.exit(1u8) }
+    }
+}
+
+test "substring pattern" {
+    assert name_matches("needle", "a_needle_b.txt", false)
+    assert !name_matches("needle", "haystack.txt", false)
+    assert name_matches("", "anything", false)
+    assert !name_matches("Needle", "needle.txt", false)
+    assert name_matches("Needle", "needle.txt", true)
+}
+
+test "glob pattern is anchored" {
+    assert name_matches("*.txt", "notes.txt", false)
+    assert !name_matches("*.txt", "notes.txt.bak", false)
+    assert !name_matches("*.txt", "txt", false)
+    assert name_matches("test_?.rs", "test_a.rs", false)
+    assert !name_matches("test_?.rs", "test_ab.rs", false)
+    assert name_matches("*needle*", "a_needle_b", false)
+    assert name_matches("[a-c]at", "bat", false)
+    assert !name_matches("[^a-c]at", "bat", false)
+    assert name_matches("[^a-c]at", "zat", false)
+    assert name_matches("*.TXT", "notes.txt", true)
+    assert name_matches("literal\\*.txt", "literal*.txt", false)
+    assert !name_matches("literal\\*.txt", "literalX.txt", false)
+}
+
+test "extension filter" {
+    let exts: Vec<str> = ["txt", "md"]
+    assert ext_matches("notes.txt", exts, false)
+    assert ext_matches("README.md", exts, false)
+    assert !ext_matches("notes.txt.bak", exts, false)
+    assert !ext_matches("txt", exts, false)
+    assert !ext_matches("notes.TXT", exts, false)
+    assert ext_matches("notes.TXT", exts, true)
+    let none: Vec<str> = []
+    assert ext_matches("anything.bin", none, false)
+}
+
+test "basename and depth parsing" {
+    assert basename("src/lib/main.blood") == "main.blood"
+    assert basename("main.blood") == "main.blood"
+    assert parse_positive("3") == 3i64
+    assert parse_positive("0") == -1i64
+    assert parse_positive("x") == -1i64
+    assert parse_positive("") == -1i64
+}
+
+test "substring agrees with naive scan" (seed: u64, mut random: std.Tape) {
+    let data: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 48u64 {
+        data.push(97u8 + (random.draw<u64>() % 3u64).to_u8())
+        i += 1u64
+    }
+    let naive = false
+    let j: u64 = 0u64
+    while j + 1u64 < data.len() {
+        if data[j] == 97u8 && data[j + 1u64] == 98u8 { naive = true; break }
+        j += 1u64
+    }
+    assert contains_sub(data, b"ab", false) == naive
+}

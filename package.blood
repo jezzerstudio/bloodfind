@@ -1,0 +1,6 @@
+Package {
+    name: "bloodfind"
+    version: "0.1.0"
+    entry: "bloodfind.main"
+    ffi: Ffi {}
+}
